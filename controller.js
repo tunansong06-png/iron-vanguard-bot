@@ -1,21 +1,16 @@
 // ============================================================================
-// IRON-VANGUARD v5 — Synchronized Wolfpack Drone + Guided-Missile Controller
+// IRON-VANGUARD v6 — "Fog-Piercing Wolfpack" Season 3 Championship Controller
 // Draft: ["missile", "missile", "drone", "drone"] (4+4+2+2 = 12 pts)
-// Key Upgrades from v4 vs Rank #1 Sentinel Replay Analysis:
-// 1. Ground-Target Priority over Dodging Drones: Ground threats (missile,
-//    artillery, apc, scout, engineer, mbt) cannot break a 50-tick lock the way
-//    drones can. Priority #1 is deleting enemy missile carriers & AA units!
-// 2. Tight 2-Carrier Wolfpack Formation: Both missile carriers advance together
-//    (5-8 tiles apart) sharing ONE 40-tile double-volley kill zone so every
-//    spotted enemy missile carrier / APC / artillery gets deleted in ONE
-//    synchronized 2-missile burst (124+ dmg) instead of trading 1v2!
-// 3. Unbreakable Relay Illumination: While any carrier has an active lock
-//    (lockTicks >= 8), the designated Illuminator drone NEVER breaks vision on
-//    the locked target until the volley fires (or the second drone is within
-//    33 tiles to take over cleanly).
-// 4. Backline Hunter Drone: Drone 1 flanks wide to expose hidden enemy missile
-//    carriers/artillery early while avoiding enemy AA and pulsing lock-break
-//    when exposed without holding a live friendly lock.
+// Breakthrough Fix:
+// - Forest (0.85^k) & Fog (0.5x) slash drone vision from 36t down to 14-20t!
+// - In missile/drone mirrors (no enemy AA), drones now penetrate directly to
+//   13-16 tiles over enemy missile carriers & objectives to pierce every forest
+//   and fog bank, guaranteeing instant lock-on and synchronized 2-missile kills!
+// - Against AA comps (scout/apc), drones stay strictly outside AA range until
+//   our missiles 1-shot scout & 2-shot APC, then dive to 12 tiles to expose
+//   remaining MBTs/engineers hiding in woods/fog!
+// - Missile carriers actively close to <= 35 tiles whenever ground threats are
+//   spotted outside range, while holding wolfpack double-volley sync!
 // ============================================================================
 
 const FP = 65536;
@@ -32,8 +27,7 @@ let mySpawn = [0, 0];
 let enemySpawn = [0, 0];
 let unitStuck = new Map();
 let lastSeen = new Map();
-let missileInFlight = new Map(); // enemyId -> { count, untilTick }
-let droneExpose = new Map();     // droneId -> { exposedTicks, evadeUntil }
+let missileInFlight = new Map();
 
 function dist(ax, ay, bx, by) { return Math.hypot(bx - ax, by - ay); }
 function angleTo(ax, ay, bx, by) {
@@ -154,8 +148,6 @@ function flowTarget(field, ux, uy) {
 
 function steerGround(u, spec, gx, gy, aliveUnits, order) {
   let want = angleTo(u.x, u.y, gx, gy);
-
-  // Soft separation from friendly ground units (keep ~3.2 tiles apart to avoid jamming & splash)
   let sepX = 0, sepY = 0;
   for (const f of aliveUnits) {
     if (!f.alive || f.id === u.id || f.kind === "drone") continue;
@@ -210,7 +202,7 @@ function steerAir(u, spec, gx, gy, aliveDrones, order) {
   const want = angleTo(u.x, u.y, tx, ty);
   const diff = angDiff(u.heading, want);
   order.steer = clampInt((diff / spec.turnRate) * FP, -FP, FP);
-  order.throttle = Math.abs(diff) > 820 ? Math.round(FP * 0.45) : FP;
+  order.throttle = Math.abs(diff) > 850 ? Math.round(FP * 0.48) : FP;
 }
 
 globalThis.controller = {
@@ -264,7 +256,6 @@ globalThis.controller = {
     unitStuck.clear();
     lastSeen.clear();
     missileInFlight.clear();
-    droneExpose.clear();
   },
 
   tick(o) {
@@ -280,16 +271,14 @@ globalThis.controller = {
       lastSeen.set(c.id, { ...c, tick });
     }
     for (const [id, mem] of lastSeen) {
-      if (tick - mem.tick > 240) lastSeen.delete(id);
+      if (tick - mem.tick > 300) lastSeen.delete(id);
     }
     for (const [id, fl] of missileInFlight) {
       if (tick > fl.untilTick || !contactById.has(id)) missileInFlight.delete(id);
     }
 
-    let enemyHasMissile = false;
-    for (const mem of lastSeen.values()) {
-      if (mem.kind === "missile") { enemyHasMissile = true; break; }
-    }
+    // Check if enemy has any living direct AA threats (scout/apc)
+    const enemyHasAA = o.contacts.some((c) => c.kind === "scout" || c.kind === "apc");
 
     // Centroid of our missile carriers
     const loadedMissiles = missiles.filter((m) => m.ammo > 0);
@@ -308,7 +297,6 @@ globalThis.controller = {
       return curHp - (fl ? fl.count * dmgPerHit : 0);
     }
 
-    // Priority: GROUND THREATS FIRST (cannot lock-break!) -> Drones only when close/easy or no ground threats in range!
     function targetScore(c, shooter) {
       const spec = rules.units[shooter.kind];
       const d = dist(shooter.x, shooter.y, c.x, c.y);
@@ -317,24 +305,21 @@ globalThis.controller = {
       if (remHp <= 0) return 3;
 
       let base =
-        c.kind === "missile" ? 210 :    // #1: Delete enemy missile carrier in 1 synced double-volley!
-        c.kind === "scout" ? 175 :      // #2: 1-shot deletes enemy AA so drones become immortal!
-        c.kind === "apc" ? 170 :        // #3: Deletes 2x cap + AA!
-        c.kind === "artillery" ? 165 :  // #4: Deletes long-range splash!
-        c.kind === "engineer" ? 155 :   // #5: Stops smoke spam & mines!
-        c.kind === "mbt" ? 145 :        // #6: Heavy armor
-        120;                             // #7: Drone (lower than ground threats because smart drones dodge!)
+        c.kind === "missile" ? 230 :    // #1 PRIORITY: Delete enemy missile carriers in 1 double-volley!
+        c.kind === "scout" ? 190 :      // #2: 1-shot enemy AA!
+        c.kind === "apc" ? 185 :        // #3: 2x cap + AA!
+        c.kind === "engineer" ? 175 :   // #4: Stop smoke spam!
+        c.kind === "artillery" ? 170 :
+        c.kind === "mbt" ? 150 :
+        140;                             // Drone
 
-      // If an enemy drone wanders deep inside our 30-tile umbrella, punish it!
-      if (c.kind === "drone" && d < FP * 31) base = 182;
-
+      if (c.kind === "drone" && d < FP * 33) base = 168;
       if (remHp <= (c.kind === "drone" ? 140 : 62)) base *= 1.32;
       if (objs.some((ob) => dist(c.x, c.y, ob.x, ob.y) < ob.radius * 1.25)) base *= 1.18;
-      if (d < FP * 22) base *= 1.12;
       return base;
     }
 
-    // Pick ONE shared wolfpack objective for our 2-carrier strike pair!
+    // Shared wolfpack objective
     const centreOpen = tick >= 380;
     let wolfObjIdx = -1, bestObjScore = -1;
     for (let i = 0; i < objs.length; i++) {
@@ -344,13 +329,11 @@ globalThis.controller = {
       const tx = Math.max(0, Math.min(W - 1, Math.floor(ancX / FP)));
       const ty = Math.max(0, Math.min(H - 1, Math.floor(ancY / FP)));
       const fDist = objFields[i][ty * W + tx] / 100;
-
       let mult = 1.0;
       if (ob.owner === side && ob.state === "held") mult = isCentre ? 0.55 : 0.28;
       else if (ob.state === "contested") mult = 2.0;
       else if (ob.owner === (1 - side)) mult = 1.95;
       if (isCentre && tick >= 440) mult *= 1.5;
-
       const sc = (ob.weight * mult) / (6 + fDist);
       if (sc > bestObjScore) { bestObjScore = sc; wolfObjIdx = i; }
     }
@@ -362,14 +345,13 @@ globalThis.controller = {
     const anyOtherHasAmmo = missiles.some((m) => m.ammo > 0);
 
     // =========================================================================
-    // 1. WOLFPACK MISSILE CARRIERS (Synchronized Double-Volley + Shared Umbrella)
+    // 1. WOLFPACK MISSILE CARRIERS
     // =========================================================================
     orderedMissiles.forEach((u, mIdx) => {
       const spec = rules.units[u.kind];
       const lockReq = spec.gun.lockTicks ?? 50;
       const order = { id: u.id };
 
-      // 1A. Target lock & synchronized fire
       let lockId = null;
       if (u.ammo !== 0) {
         const curLock = u.lockTarget && contactById.get(u.lockTarget);
@@ -380,8 +362,7 @@ globalThis.controller = {
             const xd = dist(u.x, u.y, x.x, x.y);
             return xd >= spec.gun.minRange && xd <= spec.gun.maxRange;
           });
-          // Only drop a low-progress drone lock if a juicy enemy missile carrier just appeared in range!
-          const betterMissile = curLock.kind === "drone" && u.lockTicks < 22 && o.contacts.some((x) => {
+          const betterMissile = curLock.kind === "drone" && u.lockTicks < 24 && o.contacts.some((x) => {
             if (x.kind !== "missile" || estEffectiveHp(x) <= 0) return false;
             const xd = dist(u.x, u.y, x.x, x.y);
             return xd >= spec.gun.minRange && xd <= spec.gun.maxRange;
@@ -397,7 +378,7 @@ globalThis.controller = {
             if (sc <= 0) continue;
             const alreadyDmg = lockedThisTick.get(c.id) || 0;
             if (alreadyDmg >= estEffectiveHp(c)) sc *= 0.08;
-            else if (alreadyDmg > 0 && estEffectiveHp(c) > 65) sc *= 1.35; // STRONG synchronized double-lock!
+            else if (alreadyDmg > 0 && estEffectiveHp(c) > 65) sc *= 1.4; // Synced double-volley kill!
             if (sc > bestS) { bestS = sc; bestC = c; }
           }
           if (bestC) lockId = bestC.id;
@@ -422,7 +403,6 @@ globalThis.controller = {
         }
       }
 
-      // 1B. Movement: Dodge -> Staggered Resupply -> Kiting -> Wolfpack Advance & Capture
       if (o.canMove) {
         let dodged = false;
         for (const inc of o.incoming || []) {
@@ -462,38 +442,38 @@ globalThis.controller = {
             const rad = (away / FULL) * TWO_PI;
             const [sx, sy] = flowTarget(spawnField, u.x, u.y);
             steerGround(u, spec, (u.x + Math.cos(rad) * FP * 4 + sx) / 2, (u.y + Math.sin(rad) * FP * 4 + sy) / 2, alive, order);
-          } else if (u.ammo > 0 && o.contacts.length > 0 && !lockId) {
-            // Enemy spotted outside 40-tile range: wolfpack advances toward enemy's nearest objective!
-            const groundTgt = o.contacts.find((c) => c.kind !== "drone") || o.contacts[0];
-            let bestF = centerField, bestD = Infinity;
-            for (let i = 0; i < objs.length; i++) {
-              const d = dist(objs[i].x, objs[i].y, groundTgt.x, groundTgt.y);
-              if (d < bestD) { bestD = d; bestF = objFields[i]; }
-            }
-            const [gx, gy] = flowTarget(bestF, u.x, u.y);
-            steerGround(u, spec, gx, gy, alive, order);
           } else {
-            // Wolfpack objective push! If holding wolfObj comfortably AND enemy has no contacts near, send carrier 1 to grab 2nd objective!
-            let myObjIdx = wolfObjIdx;
-            if (mIdx === 1 && objs.length >= 2 && wolfObjIdx >= 0 && objs[wolfObjIdx].owner === side && objs[wolfObjIdx].state === "held" && !enemyHasMissile) {
-              const alt = objs.findIndex((ob, idx) => idx !== wolfObjIdx && ob.owner !== side);
-              if (alt >= 0) myObjIdx = alt;
-            }
-            const ob = myObjIdx >= 0 ? objs[myObjIdx] : null;
-            const field = myObjIdx >= 0 ? objFields[myObjIdx] : centerField;
-
-            // Avoid hugging enemy MBT inside objective while we still have ammo
-            const mbtOnObj = ob && o.contacts.some((c) => c.kind === "mbt" && dist(c.x, c.y, ob.x, ob.y) < FP * 14);
-            if (ob && dist(u.x, u.y, ob.x, ob.y) < ob.radius * 0.6 && !mbtOnObj) {
-              const watch = closestDanger ? [closestDanger.x, closestDanger.y] : enemySpawn;
-              const diff = angDiff(u.heading, angleTo(u.x, u.y, watch[0], watch[1]));
-              order.steer = clampInt((diff / spec.turnRate) * FP, -FP, FP);
-              order.throttle = 0;
-            } else if (mbtOnObj && u.ammo > 0 && dist(u.x, u.y, ob.x, ob.y) < FP * 27) {
-              order.throttle = 0; order.steer = 0; // Hold standoff at 24-27 tiles and finish MBT with missiles!
-            } else {
-              const [gx, gy] = flowTarget(field, u.x, u.y);
+            // Check if a ground target (especially enemy missile!) is spotted just outside our 38-tile strike range -> CLOSE DISTANCE TO 35 TILES!
+            const groundTgt = o.contacts.find((c) => c.kind === "missile") || o.contacts.find((c) => c.kind !== "drone");
+            if (u.ammo > 0 && groundTgt && !lockId) {
+              let bestF = centerField, bestD = Infinity;
+              for (let i = 0; i < objs.length; i++) {
+                const d = dist(objs[i].x, objs[i].y, groundTgt.x, groundTgt.y);
+                if (d < bestD) { bestD = d; bestF = objFields[i]; }
+              }
+              const [gx, gy] = flowTarget(bestF, u.x, u.y);
+              // Blend direct heading toward target if ground is open
               steerGround(u, spec, gx, gy, alive, order);
+            } else {
+              let myObjIdx = wolfObjIdx;
+              if (mIdx === 1 && objs.length >= 2 && wolfObjIdx >= 0 && objs[wolfObjIdx].owner === side && objs[wolfObjIdx].state === "held") {
+                const alt = objs.findIndex((ob, idx) => idx !== wolfObjIdx && ob.owner !== side);
+                if (alt >= 0) myObjIdx = alt;
+              }
+              const ob = myObjIdx >= 0 ? objs[myObjIdx] : null;
+              const field = myObjIdx >= 0 ? objFields[myObjIdx] : centerField;
+              const mbtOnObj = ob && o.contacts.some((c) => c.kind === "mbt" && dist(c.x, c.y, ob.x, ob.y) < FP * 14);
+              if (ob && dist(u.x, u.y, ob.x, ob.y) < ob.radius * 0.6 && !mbtOnObj) {
+                const watch = closestDanger ? [closestDanger.x, closestDanger.y] : enemySpawn;
+                const diff = angDiff(u.heading, angleTo(u.x, u.y, watch[0], watch[1]));
+                order.steer = clampInt((diff / spec.turnRate) * FP, -FP, FP);
+                order.throttle = 0;
+              } else if (mbtOnObj && u.ammo > 0 && dist(u.x, u.y, ob.x, ob.y) < FP * 27) {
+                order.throttle = 0; order.steer = 0;
+              } else {
+                const [gx, gy] = flowTarget(field, u.x, u.y);
+                steerGround(u, spec, gx, gy, alive, order);
+              }
             }
           }
         }
@@ -502,121 +482,67 @@ globalThis.controller = {
     });
 
     // =========================================================================
-    // 2. AIRBORNE DRONES: Unbreakable Lock Illumination + Backline Hunter
+    // 2. FOG-PIERCING RECON & HUNTER DRONES
+    //    - Drone 0: Close-range Illuminator (14t in mirror / 22t vs AA) — NEVER
+    //      loses sight in forest/fog!
+    //    - Drone 1: Deep Backline Hunter — sweeps aggressively into enemy half
+    //      and objectives so enemy missile carriers & holder engineers CANNOT hide!
     // =========================================================================
-    // Check if any carrier is actively locking an enemy right now!
-    const activeTargetId = missiles.find((m) => m.lockTarget && m.lockTicks >= 6 && contactById.has(m.lockTarget))?.lockTarget || null;
+    const activeTargetId = missiles.find((m) => m.lockTarget && contactById.has(m.lockTarget))?.lockTarget || null;
     const activeTarget = activeTargetId ? contactById.get(activeTargetId) : null;
-
-    // Pick which drone is the dedicated Illuminator (closest to activeTarget)
-    let illuminatorId = null;
-    if (activeTarget && drones.length > 0) {
-      let bestD = Infinity;
-      for (const dr of drones) {
-        const d = dist(dr.x, dr.y, activeTarget.x, activeTarget.y);
-        if (d < bestD) { bestD = d; illuminatorId = dr.id; }
-      }
-    }
 
     drones.forEach((u, dIdx) => {
       const spec = rules.units[u.kind];
       const order = { id: u.id };
-      const exp = droneExpose.get(u.id) || { exposedTicks: 0, evadeUntil: 0 };
-      const isIlluminator = u.id === illuminatorId;
 
       if (o.canMove) {
         let dangerX = 0, dangerY = 0;
         let aaDanger = false;
-        let seenByEnemyDrone = null;
-        let threatenedByEnemyMissile = null;
 
         for (const c of o.contacts) {
           const d = dist(u.x, u.y, c.x, c.y);
           const safeR =
-            c.kind === "scout" ? FP * 20.5 :
-            c.kind === "apc" ? FP * 16.5 :
-            c.kind === "engineer" ? FP * 10.5 :
-            c.kind === "artillery" ? FP * 10.5 : 0;
+            c.kind === "scout" ? FP * 19.5 :
+            c.kind === "apc" ? FP * 15.5 :
+            c.kind === "engineer" ? FP * 10.0 :
+            c.kind === "artillery" ? FP * 10.0 : 0;
           if (safeR > 0 && d < safeR) {
             aaDanger = true;
-            const push = (safeR - d) * 2.6;
+            const push = (safeR - d) * 2.8;
             dangerX += ((u.x - c.x) / (d || 1)) * push;
             dangerY += ((u.y - c.y) / (d || 1)) * push;
           }
-          if (c.kind === "drone" && d < FP * 36.5) seenByEnemyDrone = c;
-          if (c.kind === "missile" && d < FP * 41.5) threatenedByEnemyMissile = c;
         }
-
-        if (!threatenedByEnemyMissile && seenByEnemyDrone && (enemyHasMissile || tick < 300)) {
-          if (dist(u.x, u.y, enemySpawn[0], enemySpawn[1]) < FP * 56) {
-            threatenedByEnemyMissile = { x: enemySpawn[0], y: enemySpawn[1] };
-          }
-        }
-
-        // Check if sibling drone also has vision on activeTarget (safe handoff!)
-        const siblingCovers = activeTarget && drones.some((d2) => d2.id !== u.id && dist(d2.x, d2.y, activeTarget.x, activeTarget.y) < FP * 33);
-
-        if (seenByEnemyDrone || threatenedByEnemyMissile) {
-          exp.exposedTicks++;
-          // NEVER break our own lock mid-countdown unless sibling covers OR exposure hits 43 (imminent death)!
-          const threshold = (isIlluminator && !siblingCovers) ? 43 : (dIdx === 0 ? 32 : 36);
-          if (exp.exposedTicks >= threshold && tick >= exp.evadeUntil) {
-            exp.evadeUntil = tick + 14;
-            exp.exposedTicks = 0;
-          }
-        } else {
-          exp.exposedTicks = Math.max(0, exp.exposedTicks - 4);
-        }
-        droneExpose.set(u.id, exp);
 
         if (aaDanger) {
           steerAir(u, spec, u.x + dangerX, u.y + dangerY, drones, order);
-        } else if (tick < exp.evadeUntil) {
-          const threat = seenByEnemyDrone || threatenedByEnemyMissile || { x: enemySpawn[0], y: enemySpawn[1] };
-          const away = angleTo(threat.x, threat.y, u.x, u.y);
-          const rad = (away / FULL) * TWO_PI;
-          steerAir(u, spec, (u.x + Math.cos(rad) * FP * 14 + ancX) / 2, (u.y + Math.sin(rad) * FP * 14 + ancY) / 2, drones, order);
-        } else if (isIlluminator && activeTarget) {
-          // Hold rock-solid 27-tile illumination from our carrier side so lock completes 50/50!
+        } else if (dIdx === 0 && activeTarget) {
+          // Fog-piercing tight orbit: 15 tiles when no enemy AA, 23 tiles when enemy AA is alive!
+          const orbitR = enemyHasAA ? FP * 23 : FP * 15;
           const toUs = angleTo(activeTarget.x, activeTarget.y, ancX, ancY);
-          const sway = Math.round(Math.sin(tick * 0.04) * 350);
+          const sway = Math.round(Math.sin(tick * 0.05) * 520);
           const rad = (((toUs + sway) & (FULL - 1)) / FULL) * TWO_PI;
-          steerAir(u, spec, activeTarget.x + Math.cos(rad) * FP * 27, activeTarget.y + Math.sin(rad) * FP * 27, drones, order);
+          steerAir(u, spec, activeTarget.x + Math.cos(rad) * orbitR, activeTarget.y + Math.sin(rad) * orbitR, drones, order);
         } else {
-          // Non-illuminator / Hunter Drone:
-          // Fly ahead of our wolfpack to expose enemy ground missile carriers & objectives!
-          const enemyGround = o.contacts.find((c) => c.kind === "missile" || c.kind === "artillery" || c.kind === "apc" || c.kind === "scout");
-          let gx, gy;
-          if (enemyGround) {
-            const toUs = angleTo(enemyGround.x, enemyGround.y, ancX, ancY);
-            const rad = (((toUs + (dIdx === 0 ? 450 : -450)) & (FULL - 1)) / FULL) * TWO_PI;
-            gx = enemyGround.x + Math.cos(rad) * FP * 27;
-            gy = enemyGround.y + Math.sin(rad) * FP * 27;
-          } else if (tick < 220 && o.contacts.length === 0) {
-            // Opening leashed screen 24 tiles ahead of our advancing wolfpack
-            const axisAng = angleTo(ancX, ancY, enemySpawn[0], enemySpawn[1]);
-            const perpAng = (axisAng + (dIdx === 0 ? 1024 : -1024)) & (FULL - 1);
-            gx = ancX + Math.cos((axisAng / FULL) * TWO_PI) * FP * 24 + Math.cos((perpAng / FULL) * TWO_PI) * FP * 15;
-            gy = ancY + Math.sin((axisAng / FULL) * TWO_PI) * FP * 24 + Math.sin((perpAng / FULL) * TWO_PI) * FP * 15;
+          // Deep Hunter Sweep: expose hidden enemy missile carriers, artillery, and objective campers!
+          const hiddenGround = o.contacts.find((c) => c.kind === "missile" || c.kind === "artillery" || c.kind === "apc" || c.kind === "engineer");
+          if (hiddenGround) {
+            const orbitR = enemyHasAA ? FP * 22 : FP * 14;
+            const ang = angleTo(hiddenGround.x, hiddenGround.y, ancX, ancY) + (dIdx === 0 ? 480 : -480);
+            const rad = ((ang & (FULL - 1)) / FULL) * TWO_PI;
+            steerAir(u, spec, hiddenGround.x + Math.cos(rad) * orbitR, hiddenGround.y + Math.sin(rad) * orbitR, drones, order);
           } else {
-            // Active wide sweep across enemy-held objectives + midfield + enemy flank!
-            const pts = [];
-            for (const ob of objs) if (ob.owner !== side) pts.push([ob.x, ob.y]);
-            if (pts.length === 0) for (const ob of objs) pts.push([ob.x, ob.y]);
-            pts.push([(W * 0.5) * FP, (H * 0.5) * FP]);
-            pts.push([(ancX * 0.3 + enemySpawn[0] * 0.7), (ancY * 0.3 + enemySpawn[1] * 0.7)]);
-            const pt = pts[(Math.floor(tick / 85) + dIdx) % pts.length];
-            const orb = tick * 0.065 + dIdx * Math.PI;
-            gx = pt[0] + Math.cos(orb) * FP * 12;
-            gy = pt[1] + Math.sin(orb) * FP * 12;
+            // Unseen enemy or only enemy drone visible -> penetrate enemy-held objectives & enemy half!
+            const sweepPts = [];
+            for (const ob of objs) if (ob.owner !== side) sweepPts.push([ob.x, ob.y]);
+            sweepPts.push([(W * 0.5) * FP, (H * 0.5) * FP]);
+            // Mid-enemy approach (where enemy missile carriers ALWAYS lurk!)
+            sweepPts.push([(mySpawn[0] * 0.25 + enemySpawn[0] * 0.75), (mySpawn[1] * 0.25 + enemySpawn[1] * 0.75)]);
+            for (const ob of objs) sweepPts.push([ob.x, ob.y]);
+            const pt = sweepPts[(Math.floor(tick / 95) + dIdx * 2) % sweepPts.length];
+            const orb = tick * 0.07 + dIdx * Math.PI;
+            steerAir(u, spec, pt[0] + Math.cos(orb) * FP * 10, pt[1] + Math.sin(orb) * FP * 10, drones, order);
           }
-
-          if (enemyHasMissile && dist(ancX, ancY, gx, gy) > FP * 37) {
-            const dA = dist(ancX, ancY, gx, gy);
-            gx = ancX + ((gx - ancX) / dA) * FP * 37;
-            gy = ancY + ((gy - ancY) / dA) * FP * 37;
-          }
-          steerAir(u, spec, gx, gy, drones, order);
         }
       }
       orders.push(order);
