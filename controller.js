@@ -1,5 +1,5 @@
 // ============================================================================
-// IRON-VANGUARD v8 — "Sentinel Killer" Season 3 Championship Controller
+// IRON-VANGUARD v9 — "Apex Wolfpack" Season 3 Championship Controller
 // Draft: ["missile", "missile", "drone", "drone"] (4+4+2+2 = 12 pts)
 // Verified Fixes from #1 Sentinel Replay Analysis:
 // 1. NEVER LEAVE OUR MISSILES BLIND IN COMBAT: When any enemy missile is within
@@ -498,28 +498,28 @@ globalThis.controller = {
       if (u.ammo !== 0) {
         const curLock = u.lockTarget && contactById.get(u.lockTarget);
         if (curLock) {
-          const curRem = estEffectiveHp(curLock) - (firedThisTick.get(curLock.id) || 0);
+          const baseRem = estEffectiveHp(curLock);
           const alreadyAssigned = lockedDmgThisTick.get(curLock.id) || 0;
           const d = dist(u.x, u.y, curLock.x, curLock.y);
           const curInRange = d >= spec.gun.minRange && d <= fireMaxR;
-          const overAssigned = alreadyAssigned >= curRem && o.contacts.some((x) => {
+          const overAssigned = alreadyAssigned >= baseRem && o.contacts.some((x) => {
             if (x.id === curLock.id) return false;
-            return estEffectiveHp(x) - (firedThisTick.get(x.id) || 0) > (lockedDmgThisTick.get(x.id) || 0);
+            return estEffectiveHp(x) > (lockedDmgThisTick.get(x.id) || 0);
           });
-          // Always switch to an in-range enemy missile carrier if currently locking a drone with < 30 lockTicks!
+          // Always switch to an in-range enemy missile carrier if currently locking a drone with < 32 lockTicks!
           const urgentEnemyMissile = curLock.kind !== "missile" && u.lockTicks < 32 && o.contacts.some((x) => {
             if (x.kind !== "missile") return false;
             const xd = dist(u.x, u.y, x.x, x.y);
-            const xRem = estEffectiveHp(x) - (firedThisTick.get(x.id) || 0);
+            const xRem = estEffectiveHp(x) - (lockedDmgThisTick.get(x.id) || 0);
             return xRem > 0 && xd >= spec.gun.minRange && xd <= fireMaxR;
           });
           const urgentInRange = !curInRange && u.lockTicks < 28 && o.contacts.some((x) => {
             if (x.id === curLock.id) return false;
             const xd = dist(u.x, u.y, x.x, x.y);
-            const xRem = estEffectiveHp(x) - (firedThisTick.get(x.id) || 0);
+            const xRem = estEffectiveHp(x) - (lockedDmgThisTick.get(x.id) || 0);
             return xRem > 0 && xd >= spec.gun.minRange && xd <= fireMaxR && (x.kind === "missile" || x.kind === "drone");
           });
-          if (d >= spec.gun.minRange && curRem > 0 && !overAssigned && !urgentEnemyMissile && !urgentInRange) {
+          if (d >= spec.gun.minRange && baseRem > (firedThisTick.get(curLock.id) || 0) && !overAssigned && !urgentEnemyMissile && !urgentInRange) {
             lockId = curLock.id;
           }
         }
@@ -527,15 +527,15 @@ globalThis.controller = {
         if (!lockId) {
           let bestC = null, bestS = -1;
           for (const c of o.contacts) {
-            const rem = estEffectiveHp(c) - (firedThisTick.get(c.id) || 0);
-            if (rem <= 0) continue;
+            const baseRem = estEffectiveHp(c);
+            if (baseRem - (firedThisTick.get(c.id) || 0) <= 0) continue;
             let sc = targetScore(c, u);
             if (sc <= 0) continue;
             const assigned = lockedDmgThisTick.get(c.id) || 0;
-            if (assigned >= rem) {
+            if (assigned >= baseRem) {
               sc *= 0.05;
-            } else if (assigned > 0 && rem > estMissileDmg(c.kind)) {
-              sc *= 1.55; // Synchronized double-volley kill!
+            } else if (assigned > 0 && baseRem > estMissileDmg(c.kind)) {
+              sc *= 1.65; // Synchronized double-volley kill!
             }
             if (sc > bestS) { bestS = sc; bestC = c; }
           }
@@ -712,12 +712,19 @@ globalThis.controller = {
       const order = { id: u.id };
 
       if (o.canMove) {
-        // CRITICAL COMBAT OVERRIDE:
-        // If our missile carriers are in an active missile duel (enemy missile <= 44t from our carriers
-        // OR we just took missile fire while blind!), Drone 0 becomes COMBAT OVERWATCH:
-        // stays right over / slightly behind our missiles (only avoiding direct AA!) so we have
-        // 100% continuous eyeHeight=40 vision across our entire 40t firing bubble!
-        const isCombatSpotter = (dIdx === 0 && inActiveMissileDuel && missiles.length > 0);
+        // CRITICAL COMBAT & LAST-DRONE SURVIVAL OVERRIDE:
+        // - With 2 drones in active duel: Drone 0 spots from slightly BEHIND/OVER our missiles while Drone 1 stays safely outside 43.2t!
+        // - With ONLY 1 drone left against live enemy missiles:
+        //   * If enemy missile is > 31t from our missiles -> KEEP LAST DRONE STRICTLY > 41.5t from enemy missiles!
+        //     (Enemy CANNOT shoot our last drone, while muzzleReveal 54t exposes them the tick they fire!)
+        //   * Only dive into close overwatch if enemy missile pushes <= 31t from our missiles OR we're taking fire while losing!
+        const lastDroneSafe =
+          drones.length === 1 &&
+          enemyLikelyHasLiveMissiles &&
+          !enemyDronesWiped &&
+          closestEnemyMissileD > FP * 31.0 &&
+          (scoreLead >= -50 || tick - lastUnderFireTick > 140);
+        const isCombatSpotter = (dIdx === 0 && inActiveMissileDuel && missiles.length > 0 && !lastDroneSafe);
         const zones = isCombatSpotter ? aaZones : fullThreatZones;
 
         let evX = 0, evY = 0, inDanger = false;
@@ -735,15 +742,14 @@ globalThis.controller = {
         if (inDanger) {
           steerAir(u, spec, u.x + evX, u.y + evY, drones, order);
         } else if (isCombatSpotter) {
-          // Hold rock-solid eyeHeight=40 vision directly over/slightly ahead of our missiles toward the threat!
+          // Hold eyeHeight=40 vision slightly BEHIND our missiles (maximizing range from enemy missiles while seeing 32-36t ahead!)
           const threatPt = closestEnemyMissileToAnc
             ? [closestEnemyMissileToAnc.x, closestEnemyMissileToAnc.y]
             : enemySpawn;
-          const ang = Math.atan2(threatPt[1] - ancY, threatPt[0] - ancX);
-          const sway = Math.sin(tick * 0.06) * 0.35;
-          // Sit 6-10 tiles toward threat from our missiles -> guarantees <= 34t vision to any enemy inside 40t!
-          const rawX = ancX + Math.cos(ang + sway) * FP * 8.0;
-          const rawY = ancY + Math.sin(ang + sway) * FP * 8.0;
+          const awayAng = Math.atan2(ancY - threatPt[1], ancX - threatPt[0]);
+          const sway = Math.sin(tick * 0.06) * 0.45;
+          const rawX = ancX + Math.cos(awayAng + sway) * FP * 4.5;
+          const rawY = ancY + Math.sin(awayAng + sway) * FP * 4.5;
           const [sx, sy] = clampSafe(rawX, rawY, aaZones);
           steerAir(u, spec, sx, sy, drones, order);
         } else if (!enemyLikelyHasLiveMissiles || enemyDronesWiped) {
