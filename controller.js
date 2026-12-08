@@ -455,15 +455,15 @@ globalThis.controller = {
               // Blend direct heading toward target if ground is open
               steerGround(u, spec, gx, gy, alive, order);
             } else {
-              let myObjIdx = wolfObjIdx;
-              if (mIdx === 1 && objs.length >= 2 && wolfObjIdx >= 0 && objs[wolfObjIdx].owner === side && objs[wolfObjIdx].state === "held") {
-                const alt = objs.findIndex((ob, idx) => idx !== wolfObjIdx && ob.owner !== side);
-                if (alt >= 0) myObjIdx = alt;
-              }
-              const ob = myObjIdx >= 0 ? objs[myObjIdx] : null;
-              const field = myObjIdx >= 0 ? objFields[myObjIdx] : centerField;
+              // KEEP WOLFPACK TOGETHER! Both missile carriers share one objective & 40-tile double-volley kill zone!
+              const ob = wolfObjIdx >= 0 ? objs[wolfObjIdx] : null;
+              const field = wolfObjIdx >= 0 ? objFields[wolfObjIdx] : centerField;
               const mbtOnObj = ob && o.contacts.some((c) => c.kind === "mbt" && dist(c.x, c.y, ob.x, ob.y) < FP * 14);
-              if (ob && dist(u.x, u.y, ob.x, ob.y) < ob.radius * 0.6 && !mbtOnObj) {
+              // Also pull carrier toward sibling if separated by > 10 tiles so double-volleys ALWAYS land together!
+              const sibling = missiles.find((m) => m.id !== u.id && m.ammo > 0);
+              if (sibling && dist(u.x, u.y, sibling.x, sibling.y) > FP * 10 && mIdx === 1) {
+                steerGround(u, spec, sibling.x, sibling.y, alive, order);
+              } else if (ob && dist(u.x, u.y, ob.x, ob.y) < ob.radius * 0.6 && !mbtOnObj) {
                 const watch = closestDanger ? [closestDanger.x, closestDanger.y] : enemySpawn;
                 const diff = angDiff(u.heading, angleTo(u.x, u.y, watch[0], watch[1]));
                 order.steer = clampInt((diff / spec.turnRate) * FP, -FP, FP);
