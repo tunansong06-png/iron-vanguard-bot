@@ -1,5 +1,5 @@
 // ============================================================================
-// IRON-VANGUARD v9 — "Apex Wolfpack" Season 3 Championship Controller
+// IRON-VANGUARD v10 — "Apex Wolfpack Final" Season 3 Championship Controller
 // Draft: ["missile", "missile", "drone", "drone"] (4+4+2+2 = 12 pts)
 // Verified Fixes from #1 Sentinel Replay Analysis:
 // 1. NEVER LEAVE OUR MISSILES BLIND IN COMBAT: When any enemy missile is within
@@ -642,11 +642,19 @@ globalThis.controller = {
 
             if (sibling && dist(u.x, u.y, sibling.x, sibling.y) > FP * 9.0 && mIdx === 1 && !hasWallBetween(u.x, u.y, sibling.x, sibling.y)) {
               steerGround(u, spec, sibling.x, sibling.y, alive, order);
-            } else if (ob && dist(u.x, u.y, ob.x, ob.y) < ob.radius * 0.65 && !mbtOnObj) {
-              const watch = closestDanger ? [closestDanger.x, closestDanger.y] : enemySpawn;
-              const diff = angDiff(u.heading, angleTo(u.x, u.y, watch[0], watch[1]));
-              order.steer = clampInt((diff / spec.turnRate) * FP, -FP, FP);
-              order.throttle = 0;
+            } else if (ob && dist(u.x, u.y, ob.x, ob.y) < ob.radius * 0.72 && !mbtOnObj) {
+              // Stand slightly toward our own spawn edge of the objective (maximizes standoff from enemy flank!)
+              const edgeAng = Math.atan2(mySpawn[1] - ob.y, mySpawn[0] - ob.x);
+              const ex = ob.x + Math.cos(edgeAng) * ob.radius * 0.52;
+              const ey = ob.y + Math.sin(edgeAng) * ob.radius * 0.52;
+              if (dist(u.x, u.y, ex, ey) > FP * 2.2 && !hasWallBetween(u.x, u.y, ex, ey)) {
+                steerGround(u, spec, ex, ey, alive, order);
+              } else {
+                const watch = closestDanger ? [closestDanger.x, closestDanger.y] : enemySpawn;
+                const diff = angDiff(u.heading, angleTo(u.x, u.y, watch[0], watch[1]));
+                order.steer = clampInt((diff / spec.turnRate) * FP, -FP, FP);
+                order.throttle = 0;
+              }
             } else if (mbtOnObj && u.ammo > 0 && dist(u.x, u.y, ob.x, ob.y) < FP * 31) {
               order.throttle = 0; order.steer = 0;
             } else {
@@ -712,19 +720,11 @@ globalThis.controller = {
       const order = { id: u.id };
 
       if (o.canMove) {
-        // CRITICAL COMBAT & LAST-DRONE SURVIVAL OVERRIDE:
-        // - With 2 drones in active duel: Drone 0 spots from slightly BEHIND/OVER our missiles while Drone 1 stays safely outside 43.2t!
-        // - With ONLY 1 drone left against live enemy missiles:
-        //   * If enemy missile is > 31t from our missiles -> KEEP LAST DRONE STRICTLY > 41.5t from enemy missiles!
-        //     (Enemy CANNOT shoot our last drone, while muzzleReveal 54t exposes them the tick they fire!)
-        //   * Only dive into close overwatch if enemy missile pushes <= 31t from our missiles OR we're taking fire while losing!
-        const lastDroneSafe =
-          drones.length === 1 &&
-          enemyLikelyHasLiveMissiles &&
-          !enemyDronesWiped &&
-          closestEnemyMissileD > FP * 31.0 &&
-          (scoreLead >= -50 || tick - lastUnderFireTick > 140);
-        const isCombatSpotter = (dIdx === 0 && inActiveMissileDuel && missiles.length > 0 && !lastDroneSafe);
+        // CRITICAL COMBAT OVERWATCH:
+        // Whenever an enemy missile is within 43t of our carriers (or we took fire while blind),
+        // Drone 0 provides unbroken eyeHeight=40 vision directly over/slightly behind our carriers
+        // so our pre-locked double-volleys ALWAYS fire back! (Meanwhile Drone 1 stays safely outside 43.2t!)
+        const isCombatSpotter = (dIdx === 0 && inActiveMissileDuel && missiles.length > 0);
         const zones = isCombatSpotter ? aaZones : fullThreatZones;
 
         let evX = 0, evY = 0, inDanger = false;
@@ -742,14 +742,15 @@ globalThis.controller = {
         if (inDanger) {
           steerAir(u, spec, u.x + evX, u.y + evY, drones, order);
         } else if (isCombatSpotter) {
-          // Hold eyeHeight=40 vision slightly BEHIND our missiles (maximizing range from enemy missiles while seeing 32-36t ahead!)
+          // Sit directly over / 2 tiles toward threat from our carriers -> guarantees <= 38t vision over our full 40t bubble!
           const threatPt = closestEnemyMissileToAnc
             ? [closestEnemyMissileToAnc.x, closestEnemyMissileToAnc.y]
             : enemySpawn;
-          const awayAng = Math.atan2(ancY - threatPt[1], ancX - threatPt[0]);
-          const sway = Math.sin(tick * 0.06) * 0.45;
-          const rawX = ancX + Math.cos(awayAng + sway) * FP * 4.5;
-          const rawY = ancY + Math.sin(awayAng + sway) * FP * 4.5;
+          const ang = Math.atan2(threatPt[1] - ancY, threatPt[0] - ancX);
+          const sway = Math.sin(tick * 0.06) * 0.35;
+          const offsetTiles = drones.length >= 2 ? 6.0 : 2.0;
+          const rawX = ancX + Math.cos(ang + sway) * FP * offsetTiles;
+          const rawY = ancY + Math.sin(ang + sway) * FP * offsetTiles;
           const [sx, sy] = clampSafe(rawX, rawY, aaZones);
           steerAir(u, spec, sx, sy, drones, order);
         } else if (!enemyLikelyHasLiveMissiles || enemyDronesWiped) {
